@@ -1,8 +1,9 @@
 package org.example.aisecurityscanner.model;
 
 import java.io.Serializable;
+import java.util.List;
 
 public record TaskInvestigationResult(
         boolean vulnerable,
-        VulnerabilityFinding finding // Populated when vulnerable = true; null when vulnerable = false
+        List<VulnerabilityFinding> findings
 ) implements Serializable {}

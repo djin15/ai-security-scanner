@@ -147,9 +147,9 @@ public class DeepSecurityGraphConfig {
         Context otelContext = Context.current();
         WorkspaceTools wsTools = new WorkspaceTools(state, workspaceService);
 
-        List<CompletableFuture<TaskFinding>> futures = pendingTasks.stream()
+        List<CompletableFuture<List<TaskFinding>>> futures = pendingTasks.stream()
                 .limit(MAX_INVESTIGATION_ITERATIONS)
-                .map(task -> CompletableFuture.supplyAsync(() -> {
+                .map(task -> CompletableFuture.<List<TaskFinding>>supplyAsync(() -> {
                     String taskId = task.id();
                     try (Scope ignored = otelContext.makeCurrent();
                          var agentScope = AgentTraceContext.withAgent("supervisor:" + taskId)) {
@@ -167,9 +167,13 @@ public class DeepSecurityGraphConfig {
                                     "Execute AuditTask [" + taskId + "] on '" + task.targetFile() +
                                             "': " + task.riskHypothesis()
                             );
-                            return (res != null && res.vulnerable() && res.finding() != null)
-                                    ? new TaskFinding(taskId, res.finding())
-                                    : null;
+                            if (res == null || !res.vulnerable() || res.findings() == null) {
+                                return List.<TaskFinding>of();
+                            }
+                            return res.findings().stream()
+                                    .filter(Objects::nonNull)
+                                    .map(f -> new TaskFinding(taskId, f))
+                                    .toList();
                         } finally {
                             taskSpan.end();
                         }
@@ -179,7 +183,7 @@ public class DeepSecurityGraphConfig {
 
         List<VulnerabilityFinding> findings = futures.stream()
                 .map(CompletableFuture::join)
-                .filter(Objects::nonNull)
+                .flatMap(List::stream)
                 .map(TaskFinding::finding)
                 .toList();
 
