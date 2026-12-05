@@ -97,14 +97,18 @@ public class GitHubPrReviewService {
     }
 
     private String formatInlineBody(VulnerabilityFinding f) {
-        return String.format("""
+        String trace = (f.proofTrace() == null || f.proofTrace().isEmpty())
+                ? "No trace steps provided."
+                : String.join("\n> - ", f.proofTrace());
+
+        return """
             **[Security - %s] %s**
-            
+
             %s
-            
+
             **Taint / Proof Trace:**
-            > %s
-            """, f.severity(), f.category(), f.explanation(), f.proofTrace());
+            > - %s
+            """.formatted(f.severity(), f.category(), f.explanation(), trace);
     }
 
     /**
