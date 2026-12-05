@@ -2,6 +2,7 @@ package org.example.aisecurityscanner.agent;
 
 import dev.langchain4j.service.SystemMessage;
 import dev.langchain4j.service.UserMessage;
+import dev.langchain4j.service.V;
 
 // 2. Ephemeral Sub-Agent: Runs with an isolated ChatMemory to trace a single taint path deeply
 public interface TaintTracerSubAgent {
@@ -12,5 +13,6 @@ public interface TaintTracerSubAgent {
         Return your analysis as a concise JSON summary object with fields: `status` ("CONFIRMED" or "SAFE"),
         `filePath`, `lineNumber`, `category`, `explanation`, and `proofTrace`.
         """)
-    String traceVulnerability(@UserMessage String investigationBrief);
+    @UserMessage("{{investigationBrief}}")
+    String traceVulnerability(@V("investigationBrief") String investigationBrief);
 }

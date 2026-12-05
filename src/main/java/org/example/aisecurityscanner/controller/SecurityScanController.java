@@ -1,5 +1,6 @@
 package org.example.aisecurityscanner.controller;
 
+import io.opentelemetry.api.trace.Span;
 import org.bsc.langgraph4j.CompiledGraph;
 import org.bsc.langgraph4j.GraphInput;
 import org.bsc.langgraph4j.RunnableConfig;
@@ -44,6 +45,13 @@ public class SecurityScanController {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
         }
 
+        Span currentSpan = Span.current();
+        currentSpan.setAttribute("langfuse.trace.name", "pr-code-scan");
+        currentSpan.setAttribute("langfuse.session.id", request.owner() + "/" + request.repo() + "#PR-" + request.prNumber());
+        currentSpan.setAttribute("langfuse.observation.input", """
+        {"owner":"%s","repo":"%s","commitSha":"%s","prNumber":%d}
+        """.formatted(request.owner(), request.repo(), request.commitSha(), request.prNumber()).trim());
+
         Optional<AuditState> finalState = auditGraph.invoke(
                 GraphInput.args(Map.of(
                         "owner", request.owner(),
@@ -66,6 +74,13 @@ public class SecurityScanController {
                 verdict
         );
 
+        currentSpan.setAttribute("langfuse.observation.output", """
+        {"passed":%b,"findingsCount":%d,"summary":"%s"}
+        """.formatted(
+                verdict.passed(),
+                verdict.findings() != null ? verdict.findings().size() : 0,
+                verdict.summary() != null ? verdict.summary().replace("\"", "\\\"").replace("\n", " ") : ""
+        ).trim());
         return ResponseEntity.ok(verdict);
     }
 }

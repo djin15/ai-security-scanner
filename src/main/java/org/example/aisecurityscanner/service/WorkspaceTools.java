@@ -1,79 +1,101 @@
 package org.example.aisecurityscanner.service;
 
-
 import dev.langchain4j.agent.tool.P;
 import dev.langchain4j.agent.tool.Tool;
 import org.example.aisecurityscanner.model.AuditState;
 
-import java.util.ArrayList;
-import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
-import java.util.stream.Collectors;
 
 public class WorkspaceTools {
 
-    private final String owner;
-    private final String repo;
-    private final String commitSha;
-    private final Map<String, String> workspaceFiles;
+    private static final int MAX_MATCHES = 50;
+
+    private final AuditState state;
     private final WorkspaceService workspaceService;
+    private final Map<String, String> fileCache = new ConcurrentHashMap<>();
 
     public WorkspaceTools(AuditState state, WorkspaceService workspaceService) {
-        this.owner = state.owner();
-        this.repo = state.repo();
-        this.commitSha = state.commitSha();
-        this.workspaceFiles = new ConcurrentHashMap<>(state.workspaceFiles());
+        this.state = state;
         this.workspaceService = workspaceService;
+        if (state != null && state.workspaceFiles() != null) {
+            this.fileCache.putAll(state.workspaceFiles());
+        }
     }
 
-    @Tool("Lists all files currently loaded in the workspace with their total line counts.")
+    @Tool("Lists all scannable files currently loaded in the workspace.")
     public String listWorkspaceFiles() {
-        return workspaceFiles.entrySet().stream()
-                .map(e -> e.getKey() + " (" + e.getValue().split("\n").length + " lines)")
-                .collect(Collectors.joining("\n"));
+        if (fileCache.isEmpty()) {
+            return "No scannable workspace files loaded.";
+        }
+        return String.join("\n", fileCache.keySet());
     }
 
-    @Tool("Reads a specific line range (max 120 lines) from a repository file. Fetches lazily from GitHub if not yet cached.")
+    @Tool("Reads a 1-based inclusive line range from a file in the repository.")
     public String readFileSlice(
-            @P("Repository file path") String path,
+            @P("Repository-relative file path") String path,
             @P("1-based start line") int startLine,
             @P("1-based end line") int endLine) {
 
-        String content = workspaceFiles.computeIfAbsent(
-                path, p -> workspaceService.fetchRawFile(owner, repo, p, commitSha)
-        );
-        String[] lines = content.split("\n");
+        if (path == null || path.isBlank()) {
+            return "// Invalid file path";
+        }
+
+        String content = fileCache.computeIfAbsent(path, p -> {
+            if (!WorkspaceService.isScannableFile(p)) {
+                return "// Skipped non-code or media file: " + p;
+            }
+            return (state != null && workspaceService != null)
+                    ? workspaceService.fetchRawFile(state.owner(), state.repo(), p, state.commitSha())
+                    : "// File not loaded: " + p;
+        });
+
+        if (content.startsWith("//")) {
+            return content;
+        }
+
+        String[] lines = content.split("\n", -1);
         int start = Math.max(1, startLine);
-        int end = Math.min(lines.length, Math.min(start + 120, endLine));
+        int end = Math.min(lines.length, Math.max(start, Math.min(endLine, start + 250)));
 
         StringBuilder sb = new StringBuilder();
-        for (int i = start; i <= end; i++) {
-            sb.append(i).append(": ").append(lines[i - 1]).append("\n");
+        for (int i = start - 1; i < end; i++) {
+            sb.append(i + 1).append(": ").append(lines[i]).append("\n");
         }
         return sb.toString();
     }
 
-    @Tool("Searches all loaded workspace files for a regex or keyword (e.g., class definitions, method callers, or SQL/shell sinks).")
-    public String grepWorkspace(@P("Search keyword or regex pattern") String pattern) {
+    @Tool("Searches all loaded workspace files for a regex or literal pattern and returns matching file:line entries.")
+    public String grepWorkspace(@P("Regex or text pattern to search") String pattern) {
         if (pattern == null || pattern.isBlank()) {
-            return "No search pattern provided.";
+            return "Empty search pattern.";
         }
 
-        List<String> matches = new ArrayList<>();
-        for (Map.Entry<String, String> entry : workspaceFiles.entrySet()) {
-            String[] lines = entry.getValue().split("\n");
+        Pattern compiled;
+        try {
+            compiled = Pattern.compile(pattern, Pattern.CASE_INSENSITIVE);
+        } catch (Exception e) {
+            compiled = Pattern.compile(Pattern.quote(pattern), Pattern.CASE_INSENSITIVE);
+        }
+
+        StringBuilder matches = new StringBuilder();
+        int matchCount = 0;
+
+        for (Map.Entry<String, String> entry : fileCache.entrySet()) {
+            String[] lines = entry.getValue().split("\n", -1);
             for (int i = 0; i < lines.length; i++) {
-                if (lines[i].contains(pattern) || lines[i].matches(".*" + pattern + ".*")) {
-                    matches.add(entry.getKey() + ":" + (i + 1) + ": " + lines[i].trim());
+                if (compiled.matcher(lines[i]).find()) {
+                    matches.append(entry.getKey()).append(":").append(i + 1)
+                            .append(": ").append(lines[i].trim()).append("\n");
+                    matchCount++;
+                    if (matchCount >= MAX_MATCHES) {
+                        matches.append("... (truncated after ").append(MAX_MATCHES).append(" matches)\n");
+                        return matches.toString();
+                    }
                 }
             }
         }
-
-        if (matches.isEmpty()) {
-            return "No matches found in workspace for pattern: " + pattern;
-        }
-        return String.join("\n", matches);
+        return matches.isEmpty() ? "No matches found for pattern: " + pattern : matches.toString();
     }
 }
