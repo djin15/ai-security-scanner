@@ -1,11 +1,11 @@
 package org.example.aisecurityscanner.config;
 
 import dev.langchain4j.model.chat.listener.*;
-import io.opentelemetry.api.GlobalOpenTelemetry;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.SpanKind;
 import io.opentelemetry.api.trace.StatusCode;
 import io.opentelemetry.api.trace.Tracer;
+import io.opentelemetry.context.Context;
 import org.example.aisecurityscanner.observability.AgentTraceContext;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -15,8 +15,6 @@ import java.util.concurrent.ConcurrentHashMap;
 
 @Configuration
 public class LangfuseObservabilityConfig {
-
-    private final Tracer tracer = GlobalOpenTelemetry.getTracer("ai-security-scanner");
 
     @Bean
     public ChatModelListener langfuseChatModelListener(Tracer tracer) {
@@ -31,8 +29,10 @@ public class LangfuseObservabilityConfig {
                 String agentName = AgentTraceContext.currentAgent();
 
                 Span span = tracer.spanBuilder(agentName)
+                        .setParent(Context.current())
                         .setSpanKind(SpanKind.CLIENT)
                         .setAttribute("langfuse.observation.type", "generation")
+                        .setAttribute("langfuse.observation.name", agentName)
                         .setAttribute("gen_ai.request.model", modelName)
                         .setAttribute("agent.name", agentName)
                         .setAttribute("langfuse.observation.input", ctx.request().messages().toString())

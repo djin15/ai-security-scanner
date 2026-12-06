@@ -4,7 +4,6 @@ import dev.langchain4j.model.chat.ChatLanguageModel;
 import dev.langchain4j.model.chat.listener.ChatModelListener;
 import dev.langchain4j.model.openai.OpenAiChatModel;
 import dev.langchain4j.service.AiServices;
-import io.opentelemetry.api.GlobalOpenTelemetry;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.StatusCode;
 import io.opentelemetry.api.trace.Tracer;
@@ -30,10 +29,12 @@ import org.springframework.context.annotation.Primary;
 
 import java.time.Duration;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
+import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
 import static org.bsc.langgraph4j.StateGraph.END;
@@ -44,7 +45,6 @@ import static org.bsc.langgraph4j.action.AsyncEdgeAction.edge_async;
 public class DeepSecurityGraphConfig {
 
     private static final int MAX_INVESTIGATION_ITERATIONS = 8;
-    private final Tracer tracer = GlobalOpenTelemetry.getTracer("ai-security-scanner");
 
     private record TaskFinding(String taskId, VulnerabilityFinding finding) {}
 
@@ -70,15 +70,16 @@ public class DeepSecurityGraphConfig {
     @Bean
     public CompiledGraph<AuditState> securityAuditGraph(
             ChatLanguageModel chatModel,
-            WorkspaceService workspaceService) throws GraphStateException {
+            WorkspaceService workspaceService,
+            Tracer tracer) throws GraphStateException {
 
         PlannerAgent planner = AiServices.create(PlannerAgent.class, chatModel);
 
         StateGraph<AuditState> graph = new StateGraph<>(AuditState.SCHEMA, AuditState::new)
-                .addNode("ingest_workspace", tracedNode("ingest_workspace", workspaceService::hydrateWorkspace))
-                .addNode("planner", tracedNode("planner", state -> runPlannerNode(state, planner)))
-                .addNode("supervisor_step", tracedNode("supervisor_step", state -> runSupervisorNode(state, chatModel, workspaceService)))
-                .addNode("critic_verifier", tracedNode("critic_verifier", state -> runCriticNode(state, chatModel, workspaceService)))
+                .addNode("ingest_workspace", tracedNode(tracer, "ingest_workspace", workspaceService::hydrateWorkspace))
+                .addNode("planner", tracedNode(tracer, "planner", state -> runPlannerNode(state, planner)))
+                .addNode("supervisor_step", tracedNode(tracer, "supervisor_step", state -> runSupervisorNode(state, chatModel, workspaceService, tracer)))
+                .addNode("critic_verifier", tracedNode(tracer, "critic_verifier", state -> runCriticNode(state, chatModel, workspaceService, tracer)))
 
                 .addEdge(START, "ingest_workspace")
                 .addEdge("ingest_workspace", "planner")
@@ -134,7 +135,8 @@ public class DeepSecurityGraphConfig {
     private Map<String, Object> runSupervisorNode(
             AuditState state,
             ChatLanguageModel chatModel,
-            WorkspaceService workspaceService) {
+            WorkspaceService workspaceService,
+            Tracer tracer) {
 
         List<AuditTask> pendingTasks = state.tasks().stream()
                 .filter(t -> "PENDING".equals(t.status()))
@@ -154,10 +156,11 @@ public class DeepSecurityGraphConfig {
                     try (Scope ignored = otelContext.makeCurrent();
                          var agentScope = AgentTraceContext.withAgent("supervisor:" + taskId)) {
                         Span taskSpan = tracer.spanBuilder("audit." + taskId)
+                                .setParent(otelContext)
                                 .setAttribute("audit.task.file", task.targetFile())
                                 .startSpan();
                         try (Scope taskScope = taskSpan.makeCurrent()) {
-                            SubAgentToolBridge subAgentBridge = new SubAgentToolBridge(chatModel, wsTools);
+                            SubAgentToolBridge subAgentBridge = new SubAgentToolBridge(chatModel, wsTools, tracer);
                             SupervisorAgent supervisor = AiServices.builder(SupervisorAgent.class)
                                     .chatLanguageModel(chatModel)
                                     .tools(subAgentBridge)
@@ -203,7 +206,8 @@ public class DeepSecurityGraphConfig {
     private Map<String, Object> runCriticNode(
             AuditState state,
             ChatLanguageModel chatModel,
-            WorkspaceService workspaceService) {
+            WorkspaceService workspaceService,
+            Tracer tracer) {
 
         List<VulnerabilityFinding> rawFindings = state.rawFindings();
         if (rawFindings.isEmpty()) {
@@ -224,20 +228,27 @@ public class DeepSecurityGraphConfig {
                     return CompletableFuture.<List<VulnerabilityFinding>>supplyAsync(() -> {
                         try (Scope ignored = otelContext.makeCurrent();
                              var agentScope = AgentTraceContext.withAgent("critic:" + taskId)) {
-                            CriticAgent critic = AiServices.builder(CriticAgent.class)
-                                    .chatLanguageModel(chatModel)
-                                    .tools(wsTools)
-                                    .build();
+                            Span verifySpan = tracer.spanBuilder("verify." + taskId)
+                                    .setParent(otelContext)
+                                    .startSpan();
+                            try (Scope verifyScope = verifySpan.makeCurrent()) {
+                                CriticAgent critic = AiServices.builder(CriticAgent.class)
+                                        .chatLanguageModel(chatModel)
+                                        .tools(wsTools)
+                                        .build();
 
-                            ScanVerdict verdict = critic.verifyAndRenderVerdict(
-                                    "Verify this candidate finding for repo " + state.repo() + ":\n" + candidate
-                            );
-                            List<VulnerabilityFinding> verified = (verdict != null && verdict.findings() != null)
-                                    ? verdict.findings()
-                                    : List.of();
-                            return verified.stream()
-                                    .filter(DeepSecurityGraphConfig::isBlockingSeverity)
-                                    .toList();
+                                ScanVerdict verdict = critic.verifyAndRenderVerdict(
+                                        "Verify this candidate finding for repo " + state.repo() + ":\n" + candidate
+                                );
+                                List<VulnerabilityFinding> verified = (verdict != null && verdict.findings() != null)
+                                        ? verdict.findings()
+                                        : List.of();
+                                return verified.stream()
+                                        .filter(DeepSecurityGraphConfig::isBlockingSeverity)
+                                        .toList();
+                            } finally {
+                                verifySpan.end();
+                            }
                         } catch (Exception e) {
                             Span.current().recordException(e);
                             Span.current().setStatus(StatusCode.ERROR, "Critic JSON parse fallback: " + e.getMessage());
@@ -252,6 +263,14 @@ public class DeepSecurityGraphConfig {
         List<VulnerabilityFinding> surviving = criticFutures.stream()
                 .map(CompletableFuture::join)
                 .flatMap(List::stream)
+                .collect(Collectors.toMap(
+                        f -> f.filePath() + ":" + f.lineNumber(),
+                        f -> f,
+                        (first, second) -> first,
+                        LinkedHashMap::new
+                ))
+                .values()
+                .stream()
                 .toList();
 
         boolean passed = surviving.isEmpty();
@@ -293,13 +312,16 @@ public class DeepSecurityGraphConfig {
     }
 
     private <T extends org.bsc.langgraph4j.state.AgentState> AsyncNodeAction<T> tracedNode(
+            Tracer tracer,
             String nodeName,
             NodeAction<T> action) {
         return state -> {
             Context parentContext = Context.current();
             return CompletableFuture.supplyAsync(() -> {
                 try (Scope ignored = parentContext.makeCurrent()) {
-                    Span nodeSpan = tracer.spanBuilder("graph.node." + nodeName).startSpan();
+                    Span nodeSpan = tracer.spanBuilder("graph.node." + nodeName)
+                            .setParent(parentContext)
+                            .startSpan();
                     try (Scope nodeScope = nodeSpan.makeCurrent()) {
                         return action.apply(state);
                     } catch (Exception e) {
