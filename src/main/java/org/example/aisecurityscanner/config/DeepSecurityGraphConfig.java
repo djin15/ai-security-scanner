@@ -11,8 +11,9 @@ import io.opentelemetry.context.Context;
 import io.opentelemetry.context.Scope;
 import org.bsc.langgraph4j.CompiledGraph;
 import org.bsc.langgraph4j.GraphStateException;
+import org.bsc.langgraph4j.RunnableConfig;
 import org.bsc.langgraph4j.StateGraph;
-import org.bsc.langgraph4j.action.AsyncNodeAction;
+import org.bsc.langgraph4j.action.AsyncNodeActionWithConfig;
 import org.bsc.langgraph4j.action.NodeAction;
 import org.example.aisecurityscanner.agent.CriticAgent;
 import org.example.aisecurityscanner.agent.PlannerAgent;
@@ -311,12 +312,16 @@ public class DeepSecurityGraphConfig {
                 || finding.severity().equalsIgnoreCase("CRITICAL");
     }
 
-    private <T extends org.bsc.langgraph4j.state.AgentState> AsyncNodeAction<T> tracedNode(
+    private <T extends org.bsc.langgraph4j.state.AgentState> AsyncNodeActionWithConfig<T> tracedNode(
             Tracer tracer,
             String nodeName,
             NodeAction<T> action) {
-        return state -> {
-            Context parentContext = Context.current();
+        return (state, config) -> {
+            Context parentContext = config.metadata("otel.context")
+                    .filter(Context.class::isInstance)
+                    .map(Context.class::cast)
+                    .orElseGet(Context::current);
+
             return CompletableFuture.supplyAsync(() -> {
                 try (Scope ignored = parentContext.makeCurrent()) {
                     Span nodeSpan = tracer.spanBuilder("graph.node." + nodeName)

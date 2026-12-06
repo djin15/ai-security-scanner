@@ -1,6 +1,7 @@
 package org.example.aisecurityscanner.controller;
 
 import io.opentelemetry.api.trace.Span;
+import io.opentelemetry.context.Context;
 import org.bsc.langgraph4j.CompiledGraph;
 import org.bsc.langgraph4j.GraphInput;
 import org.bsc.langgraph4j.RunnableConfig;
@@ -45,12 +46,16 @@ public class SecurityScanController {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
         }
 
+        String sessionId = request.owner() + "/" + request.repo() + "#PR-" + request.prNumber();
+
         Span currentSpan = Span.current();
         currentSpan.setAttribute("langfuse.trace.name", "pr-code-scan");
-        currentSpan.setAttribute("langfuse.session.id", request.owner() + "/" + request.repo() + "#PR-" + request.prNumber());
+        currentSpan.setAttribute("langfuse.session.id", sessionId);
         currentSpan.setAttribute("langfuse.observation.input", """
         {"owner":"%s","repo":"%s","commitSha":"%s","prNumber":%d}
         """.formatted(request.owner(), request.repo(), request.commitSha(), request.prNumber()).trim());
+
+        Context httpContext = Context.current();
 
         Optional<AuditState> finalState = auditGraph.invoke(
                 GraphInput.args(Map.of(
@@ -58,7 +63,10 @@ public class SecurityScanController {
                         "repo", request.repo(),
                         "commitSha", request.commitSha()
                 )),
-                RunnableConfig.builder().build()
+                RunnableConfig.builder()
+                        .threadId(sessionId)
+                        .addMetadata("otel.context", httpContext)
+                        .build()
         );
 
         ScanVerdict verdict = finalState
